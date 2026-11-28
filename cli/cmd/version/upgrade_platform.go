@@ -4,12 +4,37 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"time"
 
 	"github.com/llamafarm/cli/cmd/utils"
 )
+
+// installMissingBinary stages and verifies the candidate in the destination
+// directory before publishing it without overwriting an existing file.
+func installMissingBinary(target, candidate string, verify func(string) error) error {
+	staged, err := os.CreateTemp(filepath.Dir(target), ".lf-upgrade-*"+filepath.Ext(target))
+	if err != nil {
+		return fmt.Errorf("stage new binary: %w", err)
+	}
+	path := staged.Name()
+	defer os.Remove(path)
+	if err := staged.Close(); err != nil {
+		return fmt.Errorf("close staged binary: %w", err)
+	}
+	if err := copyFile(candidate, path); err != nil {
+		return fmt.Errorf("copy new binary: %w", err)
+	}
+	if err := verify(path); err != nil {
+		return fmt.Errorf("verify new binary: %w", err)
+	}
+	if err := os.Link(path, target); err != nil {
+		return fmt.Errorf("install new binary: %w", err)
+	}
+	return nil
+}
 
 // UpgradeStrategy defines the interface for platform-specific upgrade operations
 type UpgradeStrategy interface {
@@ -53,6 +78,9 @@ func (u *UnixUpgradeStrategy) PerformUpgrade(current, new string) error {
 
 func (u *UnixUpgradeStrategy) upgradeDirectly(current, new string) error {
 	utils.LogDebug("performing direct upgrade without elevation")
+	if _, err := os.Lstat(current); os.IsNotExist(err) {
+		return installMissingBinary(current, new, u.verifyBinary)
+	}
 
 	// Create backup
 	backup, err := u.createBackup(current)
@@ -229,6 +257,9 @@ func (w *WindowsUpgradeStrategy) PerformUpgrade(current, new string) error {
 
 func (w *WindowsUpgradeStrategy) upgradeDirectly(current, new string) error {
 	utils.LogDebug("performing direct upgrade without elevation")
+	if _, err := os.Lstat(current); os.IsNotExist(err) {
+		return installMissingBinary(current, new, w.verifyBinary)
+	}
 
 	// Create backup
 	backup, err := w.createBackup(current)
