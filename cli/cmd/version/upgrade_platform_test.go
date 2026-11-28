@@ -65,6 +65,31 @@ func TestUnixUpgradeStrategy(t *testing.T) {
 	}
 }
 
+func TestUnixUpgradeToEmptyInstallDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix shell fixture")
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "lf")
+	candidate := filepath.Join(dir, "download")
+	content := []byte("#!/bin/sh\n[ \"$1\" = version ]\n")
+	if err := os.WriteFile(candidate, content, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (&UnixUpgradeStrategy{}).PerformUpgrade(target, candidate); err != nil {
+		t.Fatalf("install to an empty directory: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(content) {
+		t.Fatalf("installed %q, want %q", got, content)
+	}
+}
+
 func TestWindowsUpgradeStrategy(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Skipping Windows tests on non-Windows systems")
