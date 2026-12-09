@@ -107,6 +107,19 @@ class TestParseThinkingResponseHarmony:
         assert parsed.thinking is None
         assert parsed.thinking_complete is True
 
+    def test_raw_harmony_recipient_header_and_call_terminator(self):
+        raw = (
+            "<|start|>assistant<|channel|>analysis<|message|>Need weather."
+            "<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>"
+            '{"city": "NYC"}'
+            "<|call|>"
+        )
+        parsed = parse_thinking_response(raw)
+        assert parsed.content == '{"city": "NYC"}'
+        assert parsed.thinking == "Need weather."
+        assert parsed.thinking_complete is True
+
     def test_decoded_analysis_only_without_final(self):
         raw = "analysisThe user asks for a summary, still reasoning..."
         parsed = parse_thinking_response(raw)

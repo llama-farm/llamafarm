@@ -21,7 +21,7 @@ class ParsedThinkingResponse:
 
 
 _HARMONY_CHANNEL_RE = re.compile(
-    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)(?:<\|[^|>]+\|>[^<]*)*?<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|start\|>|\Z)",
+    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)[^\n<]*?(?:<\|[^|>]+\|>[^<]*)*?<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|call\|>|<\|start\|>|\Z)",
     re.DOTALL,
 )
 _DECODED_ANALYSIS_ONLY_RE = re.compile(
