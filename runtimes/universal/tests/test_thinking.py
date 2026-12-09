@@ -86,3 +86,30 @@ class TestParseThinkingResponseHarmony:
         assert parsed.content == ""
         assert parsed.thinking == "Still reasoning through the problem..."
         assert parsed.thinking_complete is False
+
+    def test_raw_harmony_constrained_header(self):
+        raw = (
+            "<|start|>assistant<|channel|>analysis<|message|>Planning JSON."
+            "<|end|>"
+            "<|start|>assistant<|channel|>final<|constrain|>json<|message|>"
+            '{"ok": true}'
+            "<|return|>"
+        )
+        parsed = parse_thinking_response(raw)
+        assert parsed.content == '{"ok": true}'
+        assert parsed.thinking == "Planning JSON."
+        assert parsed.thinking_complete is True
+
+    def test_raw_harmony_commentary_only_preserves_content(self):
+        raw = "<|start|>assistant<|channel|>commentary<|message|>Checking tool output."
+        parsed = parse_thinking_response(raw)
+        assert parsed.content == "Checking tool output."
+        assert parsed.thinking is None
+        assert parsed.thinking_complete is True
+
+    def test_decoded_analysis_only_without_final(self):
+        raw = "analysisThe user asks for a summary, still reasoning..."
+        parsed = parse_thinking_response(raw)
+        assert parsed.content == ""
+        assert parsed.thinking == "The user asks for a summary, still reasoning..."
+        assert parsed.thinking_complete is False

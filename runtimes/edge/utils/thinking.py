@@ -24,7 +24,11 @@ class ParsedThinkingResponse:
 
 
 _HARMONY_CHANNEL_RE = re.compile(
-    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|start\|>|\Z)",
+    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)(?:<\|[^|>]+\|>[^<]*)*?<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|start\|>|\Z)",
+    re.DOTALL,
+)
+_DECODED_ANALYSIS_ONLY_RE = re.compile(
+    r"^(?:assistantanalysis\s*|analysis(?=[A-Z\s]))(.*)",
     re.DOTALL,
 )
 
@@ -34,6 +38,7 @@ def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
     if "<|channel|>" in response:
         analysis_parts: list[str] = []
         final_parts: list[str] = []
+        other_parts: list[str] = []
         matched_any = False
 
         for channel, body in _HARMONY_CHANNEL_RE.findall(response):
@@ -42,8 +47,11 @@ def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
             if channel == "analysis":
                 if cleaned:
                     analysis_parts.append(cleaned)
-            elif channel == "final" and cleaned:
-                final_parts.append(cleaned)
+            elif channel == "final":
+                if cleaned:
+                    final_parts.append(cleaned)
+            elif cleaned:
+                other_parts.append(cleaned)
 
         if matched_any:
             thinking = "\n\n".join(analysis_parts).strip() or None
@@ -53,13 +61,19 @@ def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
                     content="\n\n".join(final_parts).strip(),
                     thinking_complete=True,
                 )
+            if other_parts:
+                return ParsedThinkingResponse(
+                    thinking=thinking,
+                    content="\n\n".join(other_parts).strip(),
+                    thinking_complete=True,
+                )
             return ParsedThinkingResponse(
                 thinking=thinking,
                 content="",
                 thinking_complete=False,
             )
 
-    if "assistantfinal" in response:
+    if "<think>" not in response.lower() and "assistantfinal" in response:
         before_final, after_final = response.rsplit("assistantfinal", 1)
         thinking_raw = re.sub(
             r"^(?:assistant(?:analysis|commentary)|analysis)\s*",
@@ -76,6 +90,16 @@ def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
             content=after_final.strip(),
             thinking_complete=True,
         )
+
+    if "<think>" not in response.lower():
+        analysis_only_match = _DECODED_ANALYSIS_ONLY_RE.match(response)
+        if analysis_only_match:
+            thinking_only = analysis_only_match.group(1).strip() or None
+            return ParsedThinkingResponse(
+                thinking=thinking_only,
+                content="",
+                thinking_complete=False,
+            )
 
     return None
 
