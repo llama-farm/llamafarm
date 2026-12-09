@@ -138,3 +138,21 @@ class TestChromaStoreSSRFProtection:
 
     def test_validate_vector_store_endpoint_none_passthrough(self):
         assert validate_vector_store_endpoint(None, None) == (None, None)
+
+    def test_chroma_store_empty_env_port_uses_persistent_client(self, monkeypatch):
+        monkeypatch.setenv("CHROMADB_PORT", "")
+        monkeypatch.delenv("CHROMADB_HOST", raising=False)
+        mock_persistent = MagicMock()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch(
+                "chromadb.PersistentClient", return_value=mock_persistent
+            ) as mock_pclient,
+        ):
+            store = ChromaStore(
+                config={"collection_name": "test"},
+                project_dir=temp_dir,
+            )
+            assert store.port is None
+            mock_pclient.assert_called_once()
+            ChromaStore.clear_client_cache(f"persistent://{store.persist_directory}")

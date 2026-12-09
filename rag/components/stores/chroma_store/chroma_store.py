@@ -37,11 +37,8 @@ class ChromaStore(VectorStore):
         # This allows docker-compose to set CHROMADB_HOST and CHROMADB_PORT
         # to connect to the chromadb-server service
         self.host = config.get("host") or os.getenv("CHROMADB_HOST")
-        raw_port = (
-            config.get("port")
-            if config.get("port") is not None
-            else os.getenv("CHROMADB_PORT")
-        )
+        env_port = (os.getenv("CHROMADB_PORT") or "").strip() or None
+        raw_port = config.get("port") if config.get("port") is not None else env_port
         self.host, self.port = validate_vector_store_endpoint(
             self.host,
             raw_port,
