@@ -24,6 +24,10 @@ properties:
     minimum: 1
     maximum: 65535
     description: Server port
+  allow_private_ips:
+    type: boolean
+    default: false
+    description: Allow private RFC1918/ULA IP addresses for host (SSRF opt-in)
   distance_function:
     type: string
     enum:

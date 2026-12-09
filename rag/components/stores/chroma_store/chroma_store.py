@@ -36,13 +36,28 @@ class ChromaStore(VectorStore):
         # Support environment variable override for Docker deployment
         # This allows docker-compose to set CHROMADB_HOST and CHROMADB_PORT
         # to connect to the chromadb-server service
-        self.host = config.get("host") or os.getenv("CHROMADB_HOST")
+        raw_host = config.get("host")
+        if isinstance(raw_host, str):
+            raw_host = raw_host.strip() or None
+        env_host = (os.getenv("CHROMADB_HOST") or "").strip() or None
+        self.host = raw_host if raw_host is not None else env_host
+
+        raw_port = config.get("port")
+        if isinstance(raw_port, str):
+            raw_port = raw_port.strip() or None
         env_port = (os.getenv("CHROMADB_PORT") or "").strip() or None
-        raw_port = config.get("port") if config.get("port") is not None else env_port
+        effective_port = raw_port if raw_port is not None else env_port
+
+        allow_private_ips = config.get("allow_private_ips", False)
+        if not isinstance(allow_private_ips, bool):
+            raise ValueError(
+                f"Invalid allow_private_ips value {allow_private_ips!r}: must be a boolean."
+            )
+
         self.host, self.port = validate_vector_store_endpoint(
             self.host,
-            raw_port,
-            allow_private_ips=bool(config.get("allow_private_ips", False)),
+            effective_port,
+            allow_private_ips=allow_private_ips,
         )
         self.embedding_dimension = max(
             config.get("embedding_dimension", 768), 1

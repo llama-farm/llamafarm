@@ -1,5 +1,6 @@
 """SSRF validation tests for vector store host/port configuration (#526)."""
 
+import socket
 import tempfile
 from unittest.mock import MagicMock, patch
 
@@ -16,12 +17,15 @@ class TestVectorStoreEndpointValidation:
         "blocked_host",
         [
             "169.254.169.254",
+            "169.254.169.254.",
             "169.254.0.1",
             "metadata.google.internal",
+            "metadata.google.internal.",
             "METADATA.GOOGLE.INTERNAL",
             "metadata.goog",
             "100.100.100.200",
             "fd00:ec2::254",
+            "fd00:ec2:0::254",
             "0.0.0.0",
             "::",
             "fe80::1",
@@ -30,6 +34,10 @@ class TestVectorStoreEndpointValidation:
     def test_blocks_metadata_link_local_and_unspecified_hosts(self, blocked_host):
         with pytest.raises(ValueError, match="Blocked"):
             validate_host(blocked_host)
+        with pytest.raises(ValueError, match="Blocked"):
+            validate_host(blocked_host, allow_private_ips=True)
+        with pytest.raises(ValueError, match="Blocked"):
+            validate_host(blocked_host, allowed_hosts=[blocked_host])
 
     @pytest.mark.parametrize(
         "private_ip",
@@ -67,7 +75,7 @@ class TestVectorStoreEndpointValidation:
         with pytest.raises(ValueError):
             validate_host(malformed_host)
 
-    @pytest.mark.parametrize("bad_port", [0, -1, 65536, 70000, True, "abc"])
+    @pytest.mark.parametrize("bad_port", [0, -1, 65536, 70000, True, "abc", 8000.5])
     def test_rejects_invalid_ports(self, bad_port):
         with pytest.raises(ValueError):
             validate_port(bad_port)
@@ -77,8 +85,30 @@ class TestVectorStoreEndpointValidation:
         assert validate_port(good_port) == int(good_port)
 
     def test_env_allowlist_permits_private_ip(self, monkeypatch):
-        monkeypatch.setenv("LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS", "10.0.0.42")
+        monkeypatch.setenv(
+            "LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS", "[fd00::5],10.0.0.42"
+        )
         assert validate_host("10.0.0.42") == "10.0.0.42"
+        assert validate_host("fd00::5") == "fd00::5"
+
+    def test_dns_resolved_metadata_or_private_ip_is_blocked(self):
+        fake_meta = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))
+        ]
+        with (
+            patch("core.validation.socket.getaddrinfo", return_value=fake_meta),
+            pytest.raises(ValueError, match="Blocked"),
+        ):
+            validate_host("evil-rebind.example.com")
+
+        fake_priv = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))]
+        with patch("core.validation.socket.getaddrinfo", return_value=fake_priv):
+            with pytest.raises(ValueError, match="private"):
+                validate_host("internal-alias.example.com")
+            assert (
+                validate_host("internal-alias.example.com", allow_private_ips=True)
+                == "internal-alias.example.com"
+            )
 
 
 class TestChromaStoreSSRFProtection:
@@ -141,7 +171,7 @@ class TestChromaStoreSSRFProtection:
 
     def test_chroma_store_empty_env_port_uses_persistent_client(self, monkeypatch):
         monkeypatch.setenv("CHROMADB_PORT", "")
-        monkeypatch.delenv("CHROMADB_HOST", raising=False)
+        monkeypatch.setenv("CHROMADB_HOST", "")
         mock_persistent = MagicMock()
         with (
             tempfile.TemporaryDirectory() as temp_dir,
@@ -150,9 +180,25 @@ class TestChromaStoreSSRFProtection:
             ) as mock_pclient,
         ):
             store = ChromaStore(
-                config={"collection_name": "test"},
+                config={"collection_name": "test", "host": "", "port": ""},
                 project_dir=temp_dir,
             )
+            assert store.host is None
             assert store.port is None
             mock_pclient.assert_called_once()
             ChromaStore.clear_client_cache(f"persistent://{store.persist_directory}")
+
+    def test_chroma_store_rejects_non_bool_allow_private_ips(self):
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            pytest.raises(ValueError, match="allow_private_ips"),
+        ):
+            ChromaStore(
+                config={
+                    "collection_name": "test",
+                    "host": "10.0.0.5",
+                    "port": 8000,
+                    "allow_private_ips": "false",
+                },
+                project_dir=temp_dir,
+            )

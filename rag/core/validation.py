@@ -3,43 +3,91 @@
 import ipaddress
 import os
 import re
+import socket
 
-BLOCKED_METADATA_HOSTS = frozenset(
+BLOCKED_METADATA_HOSTNAMES = frozenset(
     {
-        "169.254.169.254",
         "metadata.google.internal",
         "metadata.goog",
-        "100.100.100.200",
-        "fd00:ec2::254",
+    }
+)
+
+BLOCKED_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
     }
 )
 
 _UNSAFE_HOST_CHARS_RE = re.compile(r"[\s/@?#\\]")
+_DIGITS_RE = re.compile(r"^\d+$")
+
+
+def _normalize_host_token(value: str) -> str:
+    return value.strip().strip("[]").rstrip(".").lower()
 
 
 def _parse_allowed_hosts(allowed_hosts: set[str] | list[str] | None) -> set[str]:
     hosts: set[str] = set()
     if allowed_hosts:
-        hosts.update(h.strip().lower() for h in allowed_hosts if h and h.strip())
+        hosts.update(_normalize_host_token(h) for h in allowed_hosts if h and h.strip())
     env_hosts = os.getenv("LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS", "")
     if env_hosts:
-        hosts.update(h.strip().lower() for h in env_hosts.split(",") if h.strip())
+        hosts.update(
+            _normalize_host_token(h) for h in env_hosts.split(",") if h.strip()
+        )
     return hosts
 
 
 def validate_port(port: int | str) -> int:
     """Validate that a TCP port is an integer in 1..65535."""
-    if isinstance(port, bool):
+    if isinstance(port, bool) or not isinstance(port, (int, str)):
         raise ValueError(f"Invalid port: {port!r}. Must be an integer in 1..65535.")
-    try:
-        port_int = int(port)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"Invalid port: {port!r}. Must be an integer in 1..65535."
-        ) from exc
+    if isinstance(port, str):
+        stripped = port.strip()
+        if not _DIGITS_RE.match(stripped):
+            raise ValueError(f"Invalid port: {port!r}. Must be an integer in 1..65535.")
+        port_int = int(stripped)
+    else:
+        port_int = port
+
     if not (1 <= port_int <= 65535):
         raise ValueError(f"Port {port_int} out of valid range (1..65535).")
     return port_int
+
+
+def _validate_ip_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    raw_host: str,
+    *,
+    allow_private_ips: bool,
+    is_explicitly_allowed: bool,
+) -> None:
+    if (
+        ip in BLOCKED_METADATA_IPS
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        raise ValueError(
+            f"Blocked vector store IP {raw_host!r}: metadata, link-local, multicast, "
+            "and unspecified addresses are not allowed."
+        )
+
+    # Loopback (127.0.0.1 / ::1) is allowed for local development; RFC1918/ULA
+    # private ranges require explicit opt-in via allow_private_ips or allowed_hosts.
+    if (
+        ip.is_private
+        and not ip.is_loopback
+        and not allow_private_ips
+        and not is_explicitly_allowed
+    ):
+        raise ValueError(
+            f"Blocked private vector store IP {raw_host!r}. "
+            "Set allow_private_ips=True or LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS "
+            "to allow private network addresses."
+        )
 
 
 def validate_host(
@@ -55,38 +103,53 @@ def validate_host(
     cleaned = host.strip()
     if "://" in cleaned or _UNSAFE_HOST_CHARS_RE.search(cleaned):
         raise ValueError(
-            f"Invalid vector store host {host!r}: must be a bare hostname or IP without scheme, path, or credentials."
+            f"Invalid vector store host {host!r}: must be a bare hostname or IP "
+            "without scheme, path, or credentials."
         )
 
-    normalized = cleaned.strip("[]").lower()
-    if normalized in BLOCKED_METADATA_HOSTS:
+    normalized = _normalize_host_token(cleaned)
+    if not normalized:
+        raise ValueError("Vector store host must be a non-empty string.")
+
+    if normalized in BLOCKED_METADATA_HOSTNAMES:
         raise ValueError(
             f"Blocked vector store host {host!r}: cloud metadata endpoints are not allowed."
         )
 
     explicitly_allowed = _parse_allowed_hosts(allowed_hosts)
-    if normalized in explicitly_allowed:
-        return cleaned
+    is_explicitly_allowed = normalized in explicitly_allowed
 
     try:
         ip = ipaddress.ip_address(normalized)
     except ValueError:
-        # Hostname (not an IP literal)
+        # Hostname: resolve DNS if available and validate every resolved address.
+        try:
+            addr_infos = socket.getaddrinfo(normalized, None)
+        except OSError:
+            addr_infos = []
+
+        for info in addr_infos:
+            resolved_raw = info[4][0]
+            resolved_norm = _normalize_host_token(resolved_raw.split("%", 1)[0])
+            try:
+                resolved_ip = ipaddress.ip_address(resolved_norm)
+            except ValueError:
+                continue
+            _validate_ip_address(
+                resolved_ip,
+                host,
+                allow_private_ips=allow_private_ips,
+                is_explicitly_allowed=is_explicitly_allowed,
+            )
+
         return cleaned
 
-    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-        raise ValueError(
-            f"Blocked vector store IP {host!r}: link-local, multicast, and unspecified addresses are not allowed."
-        )
-
-    # Loopback (127.0.0.1 / ::1) is allowed for local development; RFC1918/ULA
-    # private ranges require explicit opt-in via allow_private_ips or allowed_hosts.
-    if ip.is_private and not ip.is_loopback and not allow_private_ips:
-        raise ValueError(
-            f"Blocked private vector store IP {host!r}. "
-            "Set allow_private_ips=True or LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS to allow private network addresses."
-        )
-
+    _validate_ip_address(
+        ip,
+        host,
+        allow_private_ips=allow_private_ips,
+        is_explicitly_allowed=is_explicitly_allowed,
+    )
     return cleaned
 
 
