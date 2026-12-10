@@ -40,6 +40,12 @@ def _parse_allowed_hosts(allowed_hosts: set[str] | list[str] | None) -> set[str]
     return hosts
 
 
+def _is_private_ips_env_enabled() -> bool:
+    return os.getenv(
+        "LLAMAFARM_ALLOW_PRIVATE_VECTOR_STORE_IPS", ""
+    ).strip().lower() in {"1", "true", "yes"}
+
+
 def validate_port(port: int | str) -> int:
     """Validate that a TCP port is an integer in 1..65535."""
     if isinstance(port, bool) or not isinstance(port, (int, str)):
@@ -85,18 +91,22 @@ def _validate_ip_address(
     ):
         raise ValueError(
             f"Blocked private vector store IP {raw_host!r}. "
-            "Set allow_private_ips=True or LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS "
-            "to allow private network addresses."
+            "Set LLAMAFARM_ALLOW_PRIVATE_VECTOR_STORE_IPS=true or "
+            "LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS to allow private network addresses."
         )
 
 
 def validate_host(
     host: str,
     *,
-    allow_private_ips: bool = False,
+    allow_private_ips: bool | None = None,
     allowed_hosts: set[str] | list[str] | None = None,
 ) -> str:
-    """Validate a vector store hostname or IP against SSRF targets."""
+    """Validate a vector store hostname or IP against SSRF targets.
+
+    Returns the validated literal IP or the first validated DNS-resolved IP
+    (preventing DNS rebinding between validation and client connection).
+    """
     if not isinstance(host, str) or not host.strip():
         raise ValueError("Vector store host must be a non-empty string.")
 
@@ -116,18 +126,26 @@ def validate_host(
             f"Blocked vector store host {host!r}: cloud metadata endpoints are not allowed."
         )
 
+    effective_allow_private = (
+        _is_private_ips_env_enabled()
+        if allow_private_ips is None
+        else allow_private_ips
+    )
     explicitly_allowed = _parse_allowed_hosts(allowed_hosts)
     is_explicitly_allowed = normalized in explicitly_allowed
 
     try:
         ip = ipaddress.ip_address(normalized)
     except ValueError:
-        # Hostname: resolve DNS if available and validate every resolved address.
+        # Hostname: resolve DNS if available, validate every resolved address,
+        # and pin the connection target to a validated resolved IP.
         try:
             addr_infos = socket.getaddrinfo(normalized, None)
         except OSError:
             addr_infos = []
 
+        pinned_ipv4: ipaddress.IPv4Address | None = None
+        pinned_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
         for info in addr_infos:
             resolved_raw = info[4][0]
             resolved_norm = _normalize_host_token(resolved_raw.split("%", 1)[0])
@@ -138,16 +156,24 @@ def validate_host(
             _validate_ip_address(
                 resolved_ip,
                 host,
-                allow_private_ips=allow_private_ips,
+                allow_private_ips=effective_allow_private,
                 is_explicitly_allowed=is_explicitly_allowed,
             )
+            if pinned_ip is None:
+                pinned_ip = resolved_ip
+            if isinstance(resolved_ip, ipaddress.IPv4Address) and pinned_ipv4 is None:
+                pinned_ipv4 = resolved_ip
 
+        if pinned_ipv4 is not None:
+            return str(pinned_ipv4)
+        if pinned_ip is not None:
+            return f"[{pinned_ip}]"
         return cleaned
 
     _validate_ip_address(
         ip,
         host,
-        allow_private_ips=allow_private_ips,
+        allow_private_ips=effective_allow_private,
         is_explicitly_allowed=is_explicitly_allowed,
     )
     return cleaned
@@ -157,7 +183,7 @@ def validate_vector_store_endpoint(
     host: str | None,
     port: int | str | None,
     *,
-    allow_private_ips: bool = False,
+    allow_private_ips: bool | None = None,
     allowed_hosts: set[str] | list[str] | None = None,
 ) -> tuple[str | None, int | None]:
     """Validate optional vector store host and port configuration."""

@@ -56,9 +56,10 @@ class TestVectorStoreEndpointValidation:
         assert validate_host(private_ip, allowed_hosts=[private_ip]) == private_ip
 
     def test_allows_localhost_loopback_and_public_hostnames(self):
-        assert validate_host("localhost") == "localhost"
+        assert validate_host("localhost") in {"127.0.0.1", "[::1]"}
         assert validate_host("127.0.0.1") == "127.0.0.1"
-        assert validate_host("chromadb.example.com") == "chromadb.example.com"
+        with patch("core.validation.socket.getaddrinfo", side_effect=OSError):
+            assert validate_host("chromadb.example.com") == "chromadb.example.com"
 
     @pytest.mark.parametrize(
         "malformed_host",
@@ -107,8 +108,15 @@ class TestVectorStoreEndpointValidation:
                 validate_host("internal-alias.example.com")
             assert (
                 validate_host("internal-alias.example.com", allow_private_ips=True)
-                == "internal-alias.example.com"
+                == "10.0.0.5"
             )
+
+    def test_env_allow_private_ips_permits_private_ip(self, monkeypatch):
+        monkeypatch.setenv("LLAMAFARM_ALLOW_PRIVATE_VECTOR_STORE_IPS", "true")
+        assert validate_host("10.0.0.42") == "10.0.0.42"
+        fake_priv = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))]
+        with patch("core.validation.socket.getaddrinfo", return_value=fake_priv):
+            assert validate_host("internal-alias.example.com") == "10.0.0.5"
 
 
 class TestChromaStoreSSRFProtection:
@@ -148,11 +156,13 @@ class TestChromaStoreSSRFProtection:
 
     def test_chroma_store_allows_valid_localhost_http_client(self):
         mock_client = MagicMock()
+        fake_localhost = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
         with (
             tempfile.TemporaryDirectory() as temp_dir,
+            patch("core.validation.socket.getaddrinfo", return_value=fake_localhost),
             patch("chromadb.HttpClient", return_value=mock_client) as mock_http,
         ):
-            ChromaStore.clear_client_cache("http://localhost:18000")
+            ChromaStore.clear_client_cache("http://127.0.0.1:18000")
             store = ChromaStore(
                 config={
                     "collection_name": "test",
@@ -161,10 +171,10 @@ class TestChromaStoreSSRFProtection:
                 },
                 project_dir=temp_dir,
             )
-            assert store.host == "localhost"
+            assert store.host == "127.0.0.1"
             assert store.port == 18000
-            mock_http.assert_called_once_with(host="localhost", port=18000)
-            ChromaStore.clear_client_cache("http://localhost:18000")
+            mock_http.assert_called_once_with(host="127.0.0.1", port=18000)
+            ChromaStore.clear_client_cache("http://127.0.0.1:18000")
 
     def test_validate_vector_store_endpoint_none_passthrough(self):
         assert validate_vector_store_endpoint(None, None) == (None, None)
@@ -188,17 +198,40 @@ class TestChromaStoreSSRFProtection:
             mock_pclient.assert_called_once()
             ChromaStore.clear_client_cache(f"persistent://{store.persist_directory}")
 
-    def test_chroma_store_rejects_non_bool_allow_private_ips(self):
+    def test_chroma_store_ignores_config_allow_private_ips(self):
         with (
             tempfile.TemporaryDirectory() as temp_dir,
-            pytest.raises(ValueError, match="allow_private_ips"),
+            patch("chromadb.HttpClient") as mock_http_client,
+            pytest.raises(ValueError, match="private"),
         ):
             ChromaStore(
                 config={
                     "collection_name": "test",
                     "host": "10.0.0.5",
                     "port": 8000,
-                    "allow_private_ips": "false",
+                    "allow_private_ips": True,
                 },
                 project_dir=temp_dir,
             )
+            mock_http_client.assert_not_called()
+
+    def test_chroma_store_allows_private_ip_via_worker_env(self, monkeypatch):
+        monkeypatch.setenv("LLAMAFARM_ALLOW_PRIVATE_VECTOR_STORE_IPS", "true")
+        mock_client = MagicMock()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch("chromadb.HttpClient", return_value=mock_client) as mock_http,
+        ):
+            ChromaStore.clear_client_cache("http://10.0.0.5:8000")
+            store = ChromaStore(
+                config={
+                    "collection_name": "test",
+                    "host": "10.0.0.5",
+                    "port": 8000,
+                },
+                project_dir=temp_dir,
+            )
+            assert store.host == "10.0.0.5"
+            assert store.port == 8000
+            mock_http.assert_called_once_with(host="10.0.0.5", port=8000)
+            ChromaStore.clear_client_cache("http://10.0.0.5:8000")

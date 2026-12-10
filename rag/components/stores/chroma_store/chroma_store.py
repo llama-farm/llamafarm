@@ -48,16 +48,9 @@ class ChromaStore(VectorStore):
         env_port = (os.getenv("CHROMADB_PORT") or "").strip() or None
         effective_port = raw_port if raw_port is not None else env_port
 
-        allow_private_ips = config.get("allow_private_ips", False)
-        if not isinstance(allow_private_ips, bool):
-            raise ValueError(
-                f"Invalid allow_private_ips value {allow_private_ips!r}: must be a boolean."
-            )
-
         self.host, self.port = validate_vector_store_endpoint(
             self.host,
             effective_port,
-            allow_private_ips=allow_private_ips,
         )
         self.embedding_dimension = max(
             config.get("embedding_dimension", 768), 1
