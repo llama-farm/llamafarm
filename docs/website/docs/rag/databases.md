@@ -89,6 +89,8 @@ config:
   port: 8000
 ```
 
+> **Security note (Server mode):** Cloud metadata, link-local, multicast, and unspecified addresses are always blocked to prevent SSRF, and cannot be allowlisted. RFC1918/ULA private network addresses are blocked by default. To permit private-network or specific internal Chroma hosts in trusted worker environments, set `LLAMAFARM_ALLOW_PRIVATE_VECTOR_STORE_IPS=true` or list hosts in `LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS` (comma-separated hostnames/IPs) on the RAG worker.
+
 ---
 
 ## QdrantStore (Coming Soon)
