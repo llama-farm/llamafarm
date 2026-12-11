@@ -29,6 +29,8 @@ class TestVectorStoreEndpointValidation:
             "0.0.0.0",
             "::",
             "fe80::1",
+            "[::ffff:100.100.100.200]",
+            "::ffff:169.254.169.254",
         ],
     )
     def test_blocks_metadata_link_local_and_unspecified_hosts(self, blocked_host):
@@ -40,20 +42,26 @@ class TestVectorStoreEndpointValidation:
             validate_host(blocked_host, allowed_hosts=[blocked_host])
 
     @pytest.mark.parametrize(
-        "private_ip",
+        ("private_ip", "expected"),
         [
-            "10.0.0.1",
-            "172.16.0.5",
-            "192.168.1.10",
-            "fc00::1",
+            ("10.0.0.1", "10.0.0.1"),
+            ("172.16.0.5", "172.16.0.5"),
+            ("192.168.1.10", "192.168.1.10"),
+            ("fc00::1", "[fc00::1]"),
+            ("::ffff:10.0.0.1", "::ffff:10.0.0.1"),
         ],
     )
-    def test_blocks_private_ips_by_default_and_allows_when_opted_in(self, private_ip):
+    def test_blocks_private_ips_by_default_and_allows_when_opted_in(
+        self, private_ip, expected
+    ):
         with pytest.raises(ValueError, match="private"):
             validate_host(private_ip)
 
-        assert validate_host(private_ip, allow_private_ips=True) == private_ip
-        assert validate_host(private_ip, allowed_hosts=[private_ip]) == private_ip
+        expected_out = (
+            "[::ffff:10.0.0.1]" if private_ip == "::ffff:10.0.0.1" else expected
+        )
+        assert validate_host(private_ip, allow_private_ips=True) == expected_out
+        assert validate_host(private_ip, allowed_hosts=[private_ip]) == expected_out
 
     def test_allows_localhost_loopback_and_public_hostnames(self):
         assert validate_host("localhost") in {"127.0.0.1", "[::1]"}
@@ -90,7 +98,7 @@ class TestVectorStoreEndpointValidation:
             "LLAMAFARM_ALLOWED_VECTOR_STORE_HOSTS", "[fd00::5],10.0.0.42"
         )
         assert validate_host("10.0.0.42") == "10.0.0.42"
-        assert validate_host("fd00::5") == "fd00::5"
+        assert validate_host("fd00::5") == "[fd00::5]"
 
     def test_dns_resolved_metadata_or_private_ip_is_blocked(self):
         fake_meta = [
@@ -202,17 +210,17 @@ class TestChromaStoreSSRFProtection:
         with (
             tempfile.TemporaryDirectory() as temp_dir,
             patch("chromadb.HttpClient") as mock_http_client,
-            pytest.raises(ValueError, match="private"),
         ):
-            ChromaStore(
-                config={
-                    "collection_name": "test",
-                    "host": "10.0.0.5",
-                    "port": 8000,
-                    "allow_private_ips": True,
-                },
-                project_dir=temp_dir,
-            )
+            with pytest.raises(ValueError, match="private"):
+                ChromaStore(
+                    config={
+                        "collection_name": "test",
+                        "host": "10.0.0.5",
+                        "port": 8000,
+                        "allow_private_ips": True,
+                    },
+                    project_dir=temp_dir,
+                )
             mock_http_client.assert_not_called()
 
     def test_chroma_store_allows_private_ip_via_worker_env(self, monkeypatch):

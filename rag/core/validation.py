@@ -70,6 +70,9 @@ def _validate_ip_address(
     allow_private_ips: bool,
     is_explicitly_allowed: bool,
 ) -> None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
     if (
         ip in BLOCKED_METADATA_IPS
         or ip.is_link_local
@@ -176,7 +179,9 @@ def validate_host(
         allow_private_ips=effective_allow_private,
         is_explicitly_allowed=is_explicitly_allowed,
     )
-    return cleaned
+    if isinstance(ip, ipaddress.IPv6Address):
+        return f"[{ip}]"
+    return str(ip)
 
 
 def validate_vector_store_endpoint(
