@@ -5,6 +5,7 @@ Provides support for models like Qwen3 that use <think>...</think> tags
 for chain-of-thought reasoning.
 """
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -21,6 +22,104 @@ class ParsedThinkingResponse:
         str  # Final answer (content after </think> or full response if no thinking)
     )
     thinking_complete: bool  # Whether thinking was properly closed with </think>
+
+
+_HARMONY_CHANNEL_RE = re.compile(
+    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)([^\n<]*?(?:<\|[^|>]+\|>[^<]*)*?)<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|call\|>|<\|start\|>|\Z)",
+    re.DOTALL,
+)
+_HARMONY_RECIPIENT_RE = re.compile(r"\bto=(?:functions\.)?([A-Za-z0-9_.-]+)")
+_DECODED_ANALYSIS_ONLY_RE = re.compile(
+    r"^(?:assistantanalysis\s*|analysis(?=[A-Z\s]))(.*)",
+    re.DOTALL,
+)
+
+
+def _format_harmony_tool_call(header_meta: str, body: str) -> str:
+    """Preserve Harmony recipient tool calls as <tool_call> XML for edge detection."""
+    recipient_match = _HARMONY_RECIPIENT_RE.search(header_meta)
+    if not recipient_match:
+        return body
+
+    fn_name = recipient_match.group(1)
+    try:
+        arguments: object = json.loads(body)
+    except json.JSONDecodeError:
+        arguments = body
+
+    payload = json.dumps({"name": fn_name, "arguments": arguments})
+    return f"<tool_call>{payload}</tool_call>"
+
+
+def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
+    """Parse OpenAI Harmony channel-formatted responses (raw tokens or decoded markers)."""
+    if "<|channel|>" in response:
+        analysis_parts: list[str] = []
+        final_parts: list[str] = []
+        other_parts: list[str] = []
+        matched_any = False
+
+        for channel, header_meta, body in _HARMONY_CHANNEL_RE.findall(response):
+            matched_any = True
+            cleaned = body.strip()
+            if channel == "analysis":
+                if cleaned:
+                    analysis_parts.append(cleaned)
+            elif channel == "final":
+                if cleaned:
+                    final_parts.append(cleaned)
+            elif cleaned:
+                other_parts.append(_format_harmony_tool_call(header_meta, cleaned))
+
+        if matched_any:
+            thinking = "\n\n".join(analysis_parts).strip() or None
+            if final_parts:
+                return ParsedThinkingResponse(
+                    thinking=thinking,
+                    content="\n\n".join(final_parts).strip(),
+                    thinking_complete=True,
+                )
+            if other_parts:
+                return ParsedThinkingResponse(
+                    thinking=thinking,
+                    content="\n\n".join(other_parts).strip(),
+                    thinking_complete=True,
+                )
+            return ParsedThinkingResponse(
+                thinking=thinking,
+                content="",
+                thinking_complete=False,
+            )
+
+    if "<think>" not in response.lower() and "assistantfinal" in response:
+        before_final, after_final = response.rsplit("assistantfinal", 1)
+        thinking_raw = re.sub(
+            r"^(?:assistant(?:analysis|commentary)|analysis)\s*",
+            "",
+            before_final.strip(),
+        )
+        thinking_raw = re.sub(
+            r"(?:assistant(?:analysis|commentary))\s*",
+            "\n\n",
+            thinking_raw,
+        ).strip()
+        return ParsedThinkingResponse(
+            thinking=thinking_raw or None,
+            content=after_final.strip(),
+            thinking_complete=True,
+        )
+
+    if "<think>" not in response.lower():
+        analysis_only_match = _DECODED_ANALYSIS_ONLY_RE.match(response)
+        if analysis_only_match:
+            thinking_only = analysis_only_match.group(1).strip() or None
+            return ParsedThinkingResponse(
+                thinking=thinking_only,
+                content="",
+                thinking_complete=False,
+            )
+
+    return None
 
 
 def parse_thinking_response(response: str) -> ParsedThinkingResponse:
@@ -45,6 +144,11 @@ def parse_thinking_response(response: str) -> ParsedThinkingResponse:
         >>> parse_thinking_response("No thinking here, just answer.")
         ParsedThinkingResponse(thinking=None, content="No thinking here, just answer.", thinking_complete=True)
     """
+    # Check for OpenAI Harmony channel format (e.g., gpt-oss models)
+    harmony_parsed = _parse_harmony_response(response)
+    if harmony_parsed is not None:
+        return harmony_parsed
+
     # Pattern to match <think>...</think> with content after
     think_pattern = re.compile(
         r"<think>\s*(.*?)\s*</think>\s*(.*)",
@@ -133,12 +237,12 @@ def inject_thinking_control(
                 # Handle multimodal messages (content is a list/iterable of parts)
                 # Convert to list to safely iterate without triggering pydantic validation
                 try:
-                    content_list = list(content) if not isinstance(content, list) else content
+                    content_list = (
+                        list(content) if not isinstance(content, list) else content
+                    )
                 except Exception:
                     # If we can't convert to list, just append control as new content
-                    messages[i]["content"] = [
-                        {"type": "text", "text": control_token}
-                    ]
+                    messages[i]["content"] = [{"type": "text", "text": control_token}]
                     break
 
                 # Check if any text parts already contain control tokens
@@ -239,7 +343,9 @@ class ThinkingBudgetProcessor:
                     self.in_thinking = False
             except Exception:
                 # Per-token hook — suppress to avoid breaking generation
-                logger.debug("Think-tag detection failed in logits processor", exc_info=True)
+                logger.debug(
+                    "Think-tag detection failed in logits processor", exc_info=True
+                )
 
         # Count tokens only while in thinking mode
         if self.in_thinking and not self.thinking_ended:
