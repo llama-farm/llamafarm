@@ -5,6 +5,7 @@ Provides support for models like Qwen3 that use <think>...</think> tags
 for chain-of-thought reasoning.
 """
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -24,13 +25,30 @@ class ParsedThinkingResponse:
 
 
 _HARMONY_CHANNEL_RE = re.compile(
-    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)[^\n<]*?(?:<\|[^|>]+\|>[^<]*)*?<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|call\|>|<\|start\|>|\Z)",
+    r"(?:<\|start\|>assistant)?<\|channel\|>(\w+)([^\n<]*?(?:<\|[^|>]+\|>[^<]*)*?)<\|message\|>(.*?)(?=<\|end\|>|<\|return\|>|<\|call\|>|<\|start\|>|\Z)",
     re.DOTALL,
 )
+_HARMONY_RECIPIENT_RE = re.compile(r"\bto=(?:functions\.)?([A-Za-z0-9_.-]+)")
 _DECODED_ANALYSIS_ONLY_RE = re.compile(
     r"^(?:assistantanalysis\s*|analysis(?=[A-Z\s]))(.*)",
     re.DOTALL,
 )
+
+
+def _format_harmony_tool_call(header_meta: str, body: str) -> str:
+    """Preserve Harmony recipient tool calls as <tool_call> XML for edge detection."""
+    recipient_match = _HARMONY_RECIPIENT_RE.search(header_meta)
+    if not recipient_match:
+        return body
+
+    fn_name = recipient_match.group(1)
+    try:
+        arguments: object = json.loads(body)
+    except json.JSONDecodeError:
+        arguments = body
+
+    payload = json.dumps({"name": fn_name, "arguments": arguments})
+    return f"<tool_call>{payload}</tool_call>"
 
 
 def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
@@ -41,7 +59,7 @@ def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
         other_parts: list[str] = []
         matched_any = False
 
-        for channel, body in _HARMONY_CHANNEL_RE.findall(response):
+        for channel, header_meta, body in _HARMONY_CHANNEL_RE.findall(response):
             matched_any = True
             cleaned = body.strip()
             if channel == "analysis":
@@ -51,7 +69,7 @@ def _parse_harmony_response(response: str) -> ParsedThinkingResponse | None:
                 if cleaned:
                     final_parts.append(cleaned)
             elif cleaned:
-                other_parts.append(cleaned)
+                other_parts.append(_format_harmony_tool_call(header_meta, cleaned))
 
         if matched_any:
             thinking = "\n\n".join(analysis_parts).strip() or None
